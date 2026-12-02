@@ -2,8 +2,8 @@
 Inspector.py — Crypto Sentinel Inspector
 Evalúa cualquier activo rastreado con el motor idéntico a alert.py
 (1D macro + 4H setup + 15m timing). Sin modificaciones al bot,
-sin envío a Telegram, sin escribir en alerts_state.db (solo lectura
-informativa de cooldown).
+sin escribir en alerts_state.db (solo lectura informativa de cooldown).
+Solo envía a Telegram si se toca "Entrar en posición" (ver sentinel_shared).
 
 Uso:
     streamlit run Inspector.py --server.port 8502
@@ -38,6 +38,7 @@ from sentinel_shared import (
     evaluate_pair,
     inject_css,
     tip as _tip,
+    render_entry_button,
     render_market_snapshot,
     render_page_header,
 )
@@ -260,7 +261,7 @@ with st.sidebar:
 
 render_page_header(
     "Inspector",
-    "Motor idéntico al bot (1D macro + 4H setup + 15m timing) · sin Telegram, sin escribir en la DB",
+    "Motor idéntico al bot (1D macro + 4H setup + 15m timing) · no escribe en la DB; Telegram solo si tocás Entrar en posición",
 )
 
 # Si venimos de un clic en la tabla de pages/1_Resumen.py, preseleccionar ese
@@ -504,6 +505,24 @@ def render_side(side: str) -> None:
           </div>
         </div>
         """, unsafe_allow_html=True)
+
+        # Entrar en posición — reenvía a Telegram con el inline keyboard de producción
+        if not side_ok:
+            entry_block = "lado no permitido en market_context.json (allowed_sides)"
+        elif macro_eval.get("hard_block"):
+            entry_block = "lado bloqueado a mano (hard_block en market_context.json)"
+        elif exec_state == "INVALID_NOW":
+            entry_block = f"execution gate INVALID_NOW — {candidate.get('execution_decision', '')}"
+        else:
+            entry_block = None
+        entry_warn = None if candidate["alert"] else f"el bot NO alertaría esto ({status_text})"
+        if exec_state == "LATE":
+            entry_warn = "; ".join(filter(None, [entry_warn, "entrada tardía (execution gate LATE)"]))
+        st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
+        render_entry_button(
+            candidate, key=f"insp_{symbol}_{side}", price=current_price, origin="Inspector",
+            block_reason=entry_block, warn_reason=entry_warn,
+        )
 
     # ═══════════════════════════════════════════════════════
     # COLUMNA DERECHA — tabs

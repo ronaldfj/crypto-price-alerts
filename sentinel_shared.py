@@ -9,13 +9,18 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 import streamlit as st
 
+import alert
 from alert import (
+    MAX_ENTRY_SLIP_PCT,
+    build_alert_inline_keyboard,
+    build_order_string,
+    send_telegram,
     CRYPTO_IDS,
     TRADING_TIMEFRAME,
     ENTRY_TIMEFRAME,
@@ -369,3 +374,130 @@ def evaluate_pair(
         "allowed_sides": allowed_sides,
         "results": results,
     }
+
+
+# ── Entrar en posición (mismo mecanismo que Telegram) ──────────────────────
+#
+# El listener (tradingbnc-bot, en el VPS) usa el mismo bot que manda las alertas,
+# y un bot no recibe sus propios mensajes: si estas páginas escribieran la orden
+# como texto, el listener nunca la vería. Por eso se reenvía a Telegram con el
+# mismo inline keyboard que arma alert.py (ENTER:/ENTER_RAW:/REJECT:), y la
+# ejecución la dispara el tap en ✅ — mismo callback, mismo parse_signal, y el
+# listener borra los botones tras el primer tap (sin doble ejecución).
+
+LEVEL_COLORS = {"ok": "#28a745", "warn": "#fd7e14", "block": "#dc3545", "unknown": "#6c757d"}
+
+
+def price_vs_plan(
+    side: str, entry: float, stop: float, tp1: Optional[float], price: Optional[float]
+) -> Tuple[str, str]:
+    """(texto, nivel) de dónde está el precio respecto del plan. nivel ∈ ok/warn/block/unknown."""
+    if price is None or entry <= 0:
+        return "Precio actual no disponible", "unknown"
+    is_long = side == SIDE_LONG
+    slip = (price - entry) / entry * 100
+    if (is_long and price <= stop) or (not is_long and price >= stop):
+        return f"Precio ya cruzó el SL ({slip:+.2f}% vs entry) — no entrar", "block"
+    if tp1 is not None and ((is_long and price >= tp1) or (not is_long and price <= tp1)):
+        return f"Precio ya pasó TP1 ({slip:+.2f}% vs entry) — se perdió el trade", "block"
+    if abs(slip) > MAX_ENTRY_SLIP_PCT:
+        return (f"Fuera de ventana: {slip:+.2f}% vs entry (máx ±{MAX_ENTRY_SLIP_PCT}%) — "
+                "el R:R ya no es el planeado"), "warn"
+    return f"Dentro de ventana: {slip:+.2f}% vs entry (máx ±{MAX_ENTRY_SLIP_PCT}%)", "ok"
+
+
+def ensure_telegram_env() -> bool:
+    """alert.py lee TELEGRAM_* del entorno al importarse (en Actions vienen de los
+    secrets). Localmente Streamlit no los tiene: se toman del .env si faltan."""
+    if alert.TELEGRAM_BOT_TOKEN and alert.TELEGRAM_CHAT_ID:
+        return True
+    env_path = Path(__file__).parent / ".env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.strip().partition("=")
+            key = key.strip()
+            if not sep or key.startswith("#"):
+                continue
+            value = value.strip().strip('"').strip("'")
+            if key == "TELEGRAM_BOT_TOKEN" and not alert.TELEGRAM_BOT_TOKEN:
+                alert.TELEGRAM_BOT_TOKEN = value
+            elif key == "TELEGRAM_CHAT_ID" and not alert.TELEGRAM_CHAT_ID:
+                alert.TELEGRAM_CHAT_ID = value
+    return bool(alert.TELEGRAM_BOT_TOKEN and alert.TELEGRAM_CHAT_ID)
+
+
+def _plan_from(candidate: Dict[str, Any]) -> Dict[str, Any]:
+    tp1 = candidate.get("tp1")
+    if tp1 is None or (isinstance(tp1, float) and math.isnan(tp1)):
+        tp1 = candidate["take_profit"]
+    rm = candidate.get("risk_multiplier")
+    if rm is None or (isinstance(rm, float) and math.isnan(rm)):
+        rm = 1.0
+    return {
+        "symbol": candidate["symbol"],
+        "side": candidate["side"],
+        "entry_price": float(candidate["entry_price"]),
+        "stop_loss": float(candidate["stop_loss"]),
+        "tp1": float(tp1),
+        "take_profit": float(candidate.get("take_profit", tp1)),
+        "risk_multiplier": float(rm),
+    }
+
+
+def render_entry_button(
+    candidate: Dict[str, Any],
+    key: str,
+    price: Optional[float],
+    origin: str,
+    block_reason: Optional[str] = None,
+    warn_reason: Optional[str] = None,
+) -> None:
+    """Botón "✅ Entrar en posición": reenvía el plan a Telegram con el inline
+    keyboard de producción. Deshabilitado si `block_reason` o si el precio ya
+    cruzó SL/TP1; exige confirmación explícita si `warn_reason`, si el precio
+    está fuera de MAX_ENTRY_SLIP_PCT o si no hay precio."""
+    plan = _plan_from(candidate)
+    sent_key = f"entry_sent_{key}"
+    if st.session_state.get(sent_key):
+        st.success("Enviada a Telegram. Confirmá con ✅ en el chat para ejecutar.")
+        return
+
+    status_txt, level = price_vs_plan(plan["side"], plan["entry_price"], plan["stop_loss"], plan["tp1"], price)
+    if level == "block" and not block_reason:
+        block_reason = status_txt
+    if block_reason:
+        st.button("✅ Entrar en posición", key=f"btn_{key}", disabled=True, help=f"Bloqueado: {block_reason}")
+        st.caption(f"🚫 {block_reason}")
+        return
+
+    warnings = [w for w in (warn_reason, status_txt if level != "ok" else None) if w]
+    ack = True
+    if warnings:
+        ack = st.checkbox("Entiendo y quiero entrar igual: " + " · ".join(warnings), key=f"ack_{key}")
+
+    order_str = build_order_string(plan)
+    with st.popover("✅ Entrar en posición", disabled=not ack):
+        st.markdown("Se envía a Telegram con los botones de siempre. "
+                    f"La orden se ejecuta recién cuando tocás ✅ en el chat.\n\n`{order_str}`")
+        if st.button("Enviar a Telegram", key=f"send_{key}", type="primary"):
+            if not ensure_telegram_env():
+                st.error("Faltan TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID (entorno o .env).")
+                return
+            side_icon = "🟢 LONG" if plan["side"] == SIDE_LONG else "🔴 SHORT"
+            extra = "".join(f"⚠️ {w}\n" for w in warnings)
+            message = (
+                f"📲 <b>Entrada desde {origin}</b>\n"
+                f"<b>{pair_label(plan['symbol'])} · {side_icon}</b>\n\n"
+                f"Entry plan: {fmt_price(plan['entry_price'])} · precio ahora: "
+                f"{fmt_price(price) if price else 'N/D'}\n"
+                f"SL {fmt_price(plan['stop_loss'])} · TP1 {fmt_price(plan['tp1'])}\n"
+                f"<i>{status_txt}</i>\n{extra}\n"
+                f"Orden: <code>{order_str}</code>\n"
+                f"TP/SL % se aplican sobre el precio de llenado real.\n"
+                f"Tocá ✅ para ejecutar o ❌ para descartar."
+            )
+            if send_telegram(message, reply_markup=build_alert_inline_keyboard(plan)):
+                st.session_state[sent_key] = True
+                st.rerun()
+            else:
+                st.error("Telegram rechazó el envío — revisá la consola de Streamlit.")

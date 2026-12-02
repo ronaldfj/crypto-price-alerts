@@ -179,11 +179,13 @@ Archivos: `tests/test_alert.py`, `tests/test_data_source.py`, `tests/test_backte
 
 | Archivo | Qué hace | Frecuencia |
 |---------|----------|------------|
-| `alert_production.yml` | Escaneo completo + alertas Telegram | Cada 4h (0,4,8,12,16,20 UTC) |
+| `alert_production.yml` | Escaneo completo + alertas Telegram | Cada 4h UTC. Primario: VPS → `workflow_dispatch` a HH:05 (`deploy/vps_trigger_alerts.sh`, instalar con `deploy/install_vps_trigger.sh`). Respaldo: cron `23 */4`, que se saltea si hubo un `workflow_dispatch` OK hace <3h. `concurrency` serializa corridas |
 | `daily_summary.yml` | Resumen diario vía `daily_summary.py` | 21:00 UTC (4pm UTC-5) |
 | `backtest.yml` | Backtest manual | `workflow_dispatch` |
 
 `alerts_state.db` se commitea automáticamente después de cada ejecución del bot con `[skip ci]`.
+
+**Cron de GitHub no confiable (dic 2026):** el schedule `0 */4` bajó de 5 a 1 corrida/día con ~2.5h de demora — por eso el disparador primario es el VPS. Para chequear: `gh run list --workflow alert_production.yml` (runs/día) y `/var/log/crypto-alerts-trigger.log` en el VPS.
 
 ## Observaciones de producción (jun-jul 2026)
 

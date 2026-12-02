@@ -2,12 +2,21 @@ name: Crypto Alert Bot - Production
 
 on:
   schedule:
-    # Ejecutar cada 4 horas (cadencia de 4H candles)
-    - cron: '0 */4 * * *'
-  workflow_dispatch:  # Trigger manual
+    # Respaldo. El disparador primario es el VPS (crontab → workflow_dispatch a
+    # HH:05 cada 4h, ver deploy/vps_trigger_alerts.sh): GitHub saltea/demora los
+    # crons programados (nov 2026: de 5 a 1 corrida/día, ~2.5h tarde). Minuto 23
+    # en vez de 0 para esquivar el pico de carga de la hora en punto.
+    - cron: '23 */4 * * *'
+  workflow_dispatch:  # VPS + trigger manual
 
 permissions:
   contents: write  # Necesario para el push de "Commit DB changes" abajo
+  actions: read    # Guard: consultar la última corrida exitosa
+
+# Serializa corridas (VPS + schedule) para que nunca pisen el commit de la DB.
+concurrency:
+  group: alert-production
+  cancel-in-progress: false
 
 jobs:
   run-alerts:
@@ -15,21 +24,47 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # El schedule es solo respaldo: si una corrida disparada por workflow_dispatch
+      # (VPS o manual) terminó OK hace <3h, no re-escanear — evita alertas duplicadas
+      # por dos corridas en el mismo slot de 4h. Solo cuenta workflow_dispatch: las
+      # corridas schedule saltadas también quedan "success" y no deben encadenar
+      # más saltos si el VPS deja de disparar.
+      - name: Skip if a recent run already scanned
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh run list -R "${{ github.repository }}" --workflow alert_production.yml \
+                   --event workflow_dispatch --status success --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+          if [ -n "$last" ]; then
+            age_min=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 60 ))
+            echo "Último workflow_dispatch OK: $last (hace ${age_min} min)"
+            if [ "$age_min" -lt 180 ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::Saltado — corrida reciente hace ${age_min} min"
+            fi
+          fi
+
       - name: Checkout code
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
           cache: 'pip'  # cachea ~/.cache/pip por hash de requirements.txt
 
       - name: Install dependencies
+        if: steps.guard.outputs.skip != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Run Alert Bot
+        if: steps.guard.outputs.skip != 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -44,13 +79,14 @@ jobs:
         run: python3 alert.py
 
       - name: Run BTC Level Monitor
+        if: steps.guard.outputs.skip != 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 btc_level_monitor.py
 
       - name: Upload alerts state
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: alerts-state-db
@@ -58,7 +94,7 @@ jobs:
           retention-days: 30
 
       - name: Commit DB changes
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"

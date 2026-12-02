@@ -25,7 +25,14 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from alert import MAX_ENTRY_SLIP_PCT, SIDE_LONG
+import alert
+from alert import (
+    MAX_ENTRY_SLIP_PCT,
+    SIDE_LONG,
+    build_alert_inline_keyboard,
+    build_order_string,
+    send_telegram,
+)
 from data_source import fetch_latest_price
 from sentinel_shared import fmt_price, inject_css, pair_label, render_page_header
 
@@ -186,6 +193,102 @@ def live_status(row: pd.Series, price: Optional[float]) -> Tuple[str, str]:
     return f"Dentro de ventana: {slip:+.2f}% vs entry (máx ±{MAX_ENTRY_SLIP_PCT}%)", "#28a745"
 
 
+# ── Entrar en posición (mismo mecanismo que Telegram) ────────────────────────
+#
+# El listener (tradingbnc-bot, en el VPS) usa el mismo bot que manda las alertas,
+# y un bot no recibe sus propios mensajes: si esta página escribiera la orden como
+# texto, el listener nunca la vería. Por eso se reenvía la alerta a Telegram con
+# el mismo inline keyboard que arma alert.py (ENTER:/ENTER_RAW:/REJECT:), y la
+# ejecución la dispara el tap en ✅ — mismo callback, mismo parse_signal, y el
+# listener borra los botones tras el primer tap (sin doble ejecución).
+
+def ensure_telegram_env() -> bool:
+    """alert.py lee TELEGRAM_* del entorno al importarse (en Actions vienen de los
+    secrets). Localmente Streamlit no los tiene: se toman del .env si faltan."""
+    if alert.TELEGRAM_BOT_TOKEN and alert.TELEGRAM_CHAT_ID:
+        return True
+    env_path = Path(__file__).parent.parent / ".env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.strip().partition("=")
+            if not sep or key.startswith("#"):
+                continue
+            value = value.strip().strip('"').strip("'")
+            if key.strip() == "TELEGRAM_BOT_TOKEN" and not alert.TELEGRAM_BOT_TOKEN:
+                alert.TELEGRAM_BOT_TOKEN = value
+            elif key.strip() == "TELEGRAM_CHAT_ID" and not alert.TELEGRAM_CHAT_ID:
+                alert.TELEGRAM_CHAT_ID = value
+    return bool(alert.TELEGRAM_BOT_TOKEN and alert.TELEGRAM_CHAT_ID)
+
+
+def row_to_candidate(row: pd.Series) -> Dict[str, Any]:
+    tp1 = row["tp1"] if pd.notna(row["tp1"]) else row["take_profit"]
+    rm = row["risk_multiplier"] if pd.notna(row["risk_multiplier"]) else 1.0
+    return {
+        "symbol": row["symbol"],
+        "side": row["side"],
+        "entry_price": float(row["entry_price"]),
+        "stop_loss": float(row["stop_loss"]),
+        "tp1": float(tp1),
+        "take_profit": float(row["take_profit"]),
+        "risk_multiplier": float(rm),
+    }
+
+
+def entry_message(row: pd.Series, price: Optional[float], status_txt: str, order_str: str) -> str:
+    side_icon = "🟢 LONG" if row["side"] == SIDE_LONG else "🔴 SHORT"
+    now = f"{fmt_price(price)}" if price else "N/D"
+    return (
+        f"📲 <b>Entrada desde Inspector</b> — alerta #{int(row['id'])}\n"
+        f"<b>{pair_label(row['symbol'])} · {side_icon}</b>\n\n"
+        f"Entry alerta: {fmt_price(row['entry_price'])} · precio ahora: {now}\n"
+        f"SL {fmt_price(row['stop_loss'])} · TP1 {fmt_price(row_to_candidate(row)['tp1'])}\n"
+        f"<i>{status_txt}</i>\n\n"
+        f"Orden: <code>{order_str}</code>\n"
+        f"TP/SL % se aplican sobre el precio de llenado real.\n"
+        f"Tocá ✅ para ejecutar o ❌ para descartar."
+    )
+
+
+def render_entry_button(row: pd.Series, price: Optional[float], status_txt: str, status_color: str) -> None:
+    alert_id = int(row["id"])
+    sent_key = f"entry_sent_{alert_id}"
+    candidate = row_to_candidate(row)
+    order_str = build_order_string(candidate)
+
+    if st.session_state.get(sent_key):
+        st.success("Enviada a Telegram. Confirmá con ✅ en el chat para ejecutar.")
+        return
+
+    blocked = status_color == "#dc3545"  # cruzó SL o pasó TP1: setup muerto
+    if blocked:
+        st.button("✅ Entrar en posición", key=f"btn_{alert_id}", disabled=True,
+                  help="Bloqueado: el precio ya cruzó el SL o pasó TP1.")
+        return
+
+    needs_ack = status_color != "#28a745"  # fuera de ventana o sin precio
+    ack = True
+    if needs_ack:
+        ack = st.checkbox("Entiendo que el precio está fuera de la ventana de entrada "
+                          "(o no hay precio) y el R:R no es el de la alerta",
+                          key=f"ack_{alert_id}")
+
+    with st.popover("✅ Entrar en posición", disabled=not ack):
+        st.markdown(f"Se reenvía la alerta a Telegram con los botones de siempre. "
+                    f"La orden se ejecuta recién cuando tocás ✅ en el chat.\n\n`{order_str}`")
+        if st.button("Enviar a Telegram", key=f"send_{alert_id}", type="primary"):
+            if not ensure_telegram_env():
+                st.error("Faltan TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID (entorno o .env).")
+                return
+            ok = send_telegram(entry_message(row, price, status_txt, order_str),
+                               reply_markup=build_alert_inline_keyboard(candidate))
+            if ok:
+                st.session_state[sent_key] = True
+                st.rerun()
+            else:
+                st.error("Telegram rechazó el envío — revisá la consola de Streamlit.")
+
+
 # ── UI ───────────────────────────────────────────────────────────────────────
 
 with st.sidebar:
@@ -259,6 +362,8 @@ for _, row in active.iterrows():
             f'<b>Track record:</b> {track_txt}</div>',
             unsafe_allow_html=True,
         )
+
+        render_entry_button(row, price, status_txt, status_color)
 
         st.markdown("**Por qué se disparó**")
         groups = group_reasons(row["reasons_json"])

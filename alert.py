@@ -61,6 +61,10 @@ COOLDOWN_HOURS = int(os.getenv("COOLDOWN_HOURS", "24"))
 MIN_SCORE = float(os.getenv("MIN_SCORE", "7.0"))  # OPTIMIZED: Was 6.0 → 7.5 → 7.0
 MIN_RR = float(os.getenv("MIN_RR", "1.8"))        # OPTIMIZED: Was 2.0 → 1.8 (slightly relaxed)
 MIN_ADX = float(os.getenv("MIN_ADX", "25.0"))     # 20→25 nov 2026: validado in/out-of-sample + vivo
+# Bandas de RSI del filtro macro 1D. El piso SHORT / techo LONG bloquean tendencias fuertes
+# sostenidas (RSI diario <30 durante semanas en la caída de DOT nov 2026). 0 / 100 = sin límite.
+MACRO_SHORT_RSI_MIN = float(os.getenv("MACRO_SHORT_RSI_MIN", "30.0"))
+MACRO_LONG_RSI_MAX = float(os.getenv("MACRO_LONG_RSI_MAX", "70.0"))
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
 SLEEP_BETWEEN_ASSETS = float(os.getenv("SLEEP_BETWEEN_ASSETS", "1.0"))
 FIB_LOOKBACK = int(os.getenv("FIB_LOOKBACK", "55"))
@@ -931,7 +935,7 @@ def evaluate_macro_confirmation(
             close > ema20
             and ema20 >= ema50
             and rsi >= 45
-            and rsi <= 70
+            and rsi <= MACRO_LONG_RSI_MAX
             and (plus_di >= minus_di or adx < 18)
         )
 
@@ -1001,7 +1005,7 @@ def evaluate_macro_confirmation(
         technical_ok = (
             close < ema20
             and ema20 <= ema50
-            and 30 <= rsi <= 55
+            and MACRO_SHORT_RSI_MIN <= rsi <= 55
             and (minus_di >= plus_di or adx < 18)
         )
 

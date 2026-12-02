@@ -305,3 +305,11 @@ class TestHealthCheck:
             ok, msg = data_source.health_check()
         assert ok is False
         assert "zero volume" in msg
+
+
+@pytest.mark.parametrize("tf", ["6h", "12h", "1d", "1D", "1w", "1W"])
+def test_okx_daily_plus_bars_are_utc_aligned(tf):
+    # OKX "1D"/"1W"/"6H"/"12H" cierran en hora HK (UTC+8); el fallback en vivo
+    # debe usar las variantes UTC para coincidir con Bybit y con el backtester.
+    from data_source import OKX_INTERVAL_MAP
+    assert OKX_INTERVAL_MAP[tf].endswith("utc")

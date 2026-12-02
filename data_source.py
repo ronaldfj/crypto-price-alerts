@@ -76,14 +76,18 @@ BYBIT_INTERVAL_MAP: Dict[str, str] = {
     "1w": "W", "1W": "W",
 }
 
-# OKX: "1m","3m","5m","15m","30m","1H","2H","4H","6H","12H","1D","1W"
+# OKX: "1m","3m","5m","15m","30m","1H","2H","4H","6H","12H","1D","1W".
+# 6H/12H/1D/1W sin sufijo cierran en hora de Hong Kong (UTC+8, vela diaria abre 16:00 UTC);
+# las variantes "utc" alinean con Bybit (00:00 UTC). Sin esto, cuando Bybit falla (bloquea las
+# IPs de GitHub Actions) el filtro macro 1D en vivo evaluaba una vela desfasada 8h respecto del
+# backtester — nov 2026: RSI diario DOT 30.25 (OKX HK) vs 25.15 (Bybit UTC) → macro_ok opuesto.
 OKX_INTERVAL_MAP: Dict[str, str] = {
     "1m": "1m", "3m": "3m", "5m": "5m",
     "15m": "15m", "15min": "15m",
     "30m": "30m",
-    "1h": "1H", "2h": "2H", "4h": "4H", "6h": "6H", "12h": "12H",
-    "1d": "1D", "1D": "1D",
-    "1w": "1W", "1W": "1W",
+    "1h": "1H", "2h": "2H", "4h": "4H", "6h": "6Hutc", "12h": "12Hutc",
+    "1d": "1Dutc", "1D": "1Dutc",
+    "1w": "1Wutc", "1W": "1Wutc",
 }
 
 INTERVAL_SECONDS: Dict[str, int] = {
@@ -138,6 +142,7 @@ def _bybit_request(
     if start_ms is not None:
         params["start"] = start_ms
 
+    last_block: Optional[int] = None
     backoff = HTTP_BACKOFF
     for _ in range(HTTP_RETRIES):
         try:
@@ -149,6 +154,7 @@ def _bybit_request(
                 print(f"⚠️ Bybit {pair} {interval}: retCode={payload.get('retCode')} msg={payload.get('retMsg')}")
                 return None
             if r.status_code in (429, 418, 403):
+                last_block = r.status_code
                 ra = float(r.headers.get("Retry-After", backoff))
                 time.sleep(ra)
                 backoff *= 2
@@ -166,6 +172,10 @@ def _bybit_request(
         except Exception as exc:
             print(f"⚠️ Bybit {pair} {interval}: unexpected {exc}")
             return None
+    if last_block is not None:
+        # Antes silencioso: Bybit responde 403 a IPs de GitHub Actions y el fallback a OKX
+        # pasaba inadvertido en los logs.
+        print(f"⚠️ Bybit {pair} {interval}: http {last_block} tras {HTTP_RETRIES} intentos — fallback a OKX")
     return None
 
 

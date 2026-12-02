@@ -313,3 +313,66 @@ def test_okx_daily_plus_bars_are_utc_aligned(tf):
     # debe usar las variantes UTC para coincidir con Bybit y con el backtester.
     from data_source import OKX_INTERVAL_MAP
     assert OKX_INTERVAL_MAP[tf].endswith("utc")
+
+
+# ── Bybit 403: cortocircuito a OKX ───────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _reset_bybit_block():
+    data_source._bybit_blocked_until = 0.0
+    yield
+    data_source._bybit_blocked_until = 0.0
+
+
+def _resp(code, json_body=None):
+    r = MagicMock()
+    r.status_code = code
+    r.headers = {}
+    r.text = ""
+    if json_body is not None:
+        r.json.return_value = json_body
+    return r
+
+
+class TestBybitBlockShortCircuit:
+    def test_403_returns_immediately_without_retry_or_sleep(self):
+        with patch("requests.get", return_value=_resp(403)) as get, patch("time.sleep") as sleep:
+            assert data_source._bybit_request("BTCUSDT", "240", 10) is None
+        assert get.call_count == 1
+        sleep.assert_not_called()
+
+    def test_after_403_next_requests_skip_bybit_network(self):
+        with patch("requests.get", return_value=_resp(403)):
+            data_source._bybit_request("BTCUSDT", "240", 10)
+        with patch("requests.get") as get:
+            assert data_source._bybit_request("ETHUSDT", "D", 10) is None
+        get.assert_not_called()
+
+    def test_block_expires_after_ttl(self):
+        with patch("requests.get", return_value=_resp(403)):
+            data_source._bybit_request("BTCUSDT", "240", 10)
+        data_source._bybit_blocked_until = 0.0  # simula TTL vencido
+        ok = _resp(200, {"retCode": 0, "result": {"list": [["1", "1", "1", "1", "1", "1", "1"]]}})
+        with patch("requests.get", return_value=ok) as get:
+            assert data_source._bybit_request("BTCUSDT", "240", 10)
+        assert get.call_count == 1
+
+    def test_429_still_retries_and_does_not_block(self):
+        with patch("requests.get", return_value=_resp(429)) as get, patch("time.sleep"):
+            assert data_source._bybit_request("BTCUSDT", "240", 10) is None
+        assert get.call_count == data_source.HTTP_RETRIES
+        assert not data_source._bybit_is_blocked()
+
+    def test_latest_price_skips_bybit_ticker_when_blocked(self):
+        data_source._mark_bybit_blocked("test")
+        okx = _resp(200, {"code": "0", "data": [{"last": "123.4"}]})
+        with patch("requests.get", return_value=okx) as get:
+            assert data_source.fetch_latest_price("BTC") == 123.4
+        assert get.call_count == 1
+        assert "okx" in get.call_args[0][0]
+
+    def test_latest_price_403_marks_block_and_falls_back(self):
+        okx = _resp(200, {"code": "0", "data": [{"last": "50"}]})
+        with patch("requests.get", side_effect=[_resp(403), okx]):
+            assert data_source.fetch_latest_price("ETH") == 50.0
+        assert data_source._bybit_is_blocked()

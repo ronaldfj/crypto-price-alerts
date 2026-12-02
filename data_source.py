@@ -37,6 +37,24 @@ HTTP_RETRIES = int(os.getenv("DATA_HTTP_RETRIES", "2"))
 HTTP_BACKOFF = float(os.getenv("DATA_HTTP_BACKOFF", "1.0"))
 
 BYBIT_MAX_LIMIT = 1000
+
+# Bybit responde 403 a IPs de cloud (GitHub Actions) en *todos* los pares: reintentar
+# cada request con backoff solo suma ~2 min por escaneo antes de caer igual a OKX.
+# Tras el primer 403 se saltea Bybit durante BYBIT_BLOCK_TTL_SEC (no para siempre:
+# en un proceso largo como Streamlit local, un 403 pasajero no debe apagar Bybit).
+BYBIT_BLOCK_TTL_SEC = float(os.getenv("BYBIT_BLOCK_TTL_SEC", "1800"))
+_bybit_blocked_until: float = 0.0
+
+
+def _bybit_is_blocked() -> bool:
+    return time.time() < _bybit_blocked_until
+
+
+def _mark_bybit_blocked(context: str) -> None:
+    global _bybit_blocked_until
+    if not _bybit_is_blocked():
+        print(f"⚠️ Bybit http 403 ({context}) — salteando Bybit {BYBIT_BLOCK_TTL_SEC:.0f}s, fallback directo a OKX")
+    _bybit_blocked_until = time.time() + BYBIT_BLOCK_TTL_SEC
 OKX_MAX_LIMIT = 300
 
 DATA_SOURCE_ORDER = [
@@ -142,6 +160,9 @@ def _bybit_request(
     if start_ms is not None:
         params["start"] = start_ms
 
+    if _bybit_is_blocked():
+        return None
+
     last_block: Optional[int] = None
     backoff = HTTP_BACKOFF
     for _ in range(HTTP_RETRIES):
@@ -153,7 +174,10 @@ def _bybit_request(
                     return payload.get("result", {}).get("list", []) or []
                 print(f"⚠️ Bybit {pair} {interval}: retCode={payload.get('retCode')} msg={payload.get('retMsg')}")
                 return None
-            if r.status_code in (429, 418, 403):
+            if r.status_code == 403:
+                _mark_bybit_blocked(f"{pair} {interval}")
+                return None
+            if r.status_code in (429, 418):
                 last_block = r.status_code
                 ra = float(r.headers.get("Retry-After", backoff))
                 time.sleep(ra)
@@ -173,9 +197,7 @@ def _bybit_request(
             print(f"⚠️ Bybit {pair} {interval}: unexpected {exc}")
             return None
     if last_block is not None:
-        # Antes silencioso: Bybit responde 403 a IPs de GitHub Actions y el fallback a OKX
-        # pasaba inadvertido en los logs.
-        print(f"⚠️ Bybit {pair} {interval}: http {last_block} tras {HTTP_RETRIES} intentos — fallback a OKX")
+        print(f"⚠️ Bybit {pair} {interval}: http {last_block} (rate limit) tras {HTTP_RETRIES} intentos — fallback a OKX")
     return None
 
 
@@ -515,14 +537,16 @@ def _okx_fetch_range(
 def fetch_latest_price(symbol: str) -> Optional[float]:
     """Bybit ticker primero, OKX fallback."""
     pair = _bybit_pair(symbol)
-    if pair is not None:
+    if pair is not None and not _bybit_is_blocked():
         try:
             r = requests.get(
                 f"{BYBIT_BASE_URL}/v5/market/tickers",
                 params={"category": "spot", "symbol": pair},
                 timeout=HTTP_TIMEOUT,
             )
-            if r.status_code == 200:
+            if r.status_code == 403:
+                _mark_bybit_blocked(f"ticker {pair}")
+            elif r.status_code == 200:
                 payload = r.json()
                 if payload.get("retCode") == 0:
                     items = payload.get("result", {}).get("list", [])

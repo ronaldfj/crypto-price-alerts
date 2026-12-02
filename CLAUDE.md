@@ -124,6 +124,7 @@ Claves relevantes por asset: `caution_level`, `allowed_sides`, `hard_block_long/
 - `fetch_klines(symbol, timeframe, candles_needed)` → DataFrame con columnas: ts, Open, High, Low, Close, Volume, QuoteVolume, __source__
 - Última fila siempre es vela cerrada (drop_unclosed=True por defecto)
 - OKX usa barras `*utc` (`1Dutc`, `6Hutc`…): las de OKX sin sufijo cierran en hora HK (UTC+8) y desfasaban 8h la vela 1D respecto de Bybit/backtester (nov 2026: RSI DOT 30.25 vs 25.15 → `macro_ok` opuesto). En GitHub Actions Bybit suele dar 403, así que el escaneo en vivo corre en la práctica sobre OKX
+- Tras el primer 403 de Bybit (klines o ticker) se saltea Bybit por `BYBIT_BLOCK_TTL_SEC` (default 1800s) y se va directo a OKX — antes cada request reintentaba con backoff (~2 min extra por escaneo). 429/418 (rate limit) sí reintentan
 
 ## SQLite — tabla `alerts`
 
